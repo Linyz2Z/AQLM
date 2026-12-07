@@ -31,11 +31,10 @@ from hf_generate_benchmark import (
 
 MODELS = (
     ("FP16", "base", "Qwen2-1.5B", False),
-    ("AWQ-4bit", "awq", "Qwen2-1.5B-AutoAWQ-4Bit-v2", False),
     ("AWQ-4bit-Opt", "awq", "Qwen2-1.5B-AutoAWQ-4Bit-v2", True),
-    ("AQLM-2bit", "aqlm", "Qwen2-1.5B-AQLM-2x8-v2-e2e-HF", False),
     ("AQLM-PV-2bit", "aqlm", "Qwen2-1.5B-AQLM-2x8-200k-v2-ft-PV-HF", False),
-    ("CRVQ-PV", "crvq", "Qwen2-1.5B-CRVQ-2x8+8+8-0.03-200k-appended-20pct-v4-ft-PV-HF", False),
+    ("CRVQ-PV-2.04bit", "crvq", "Qwen2-1.5B-CRVQ-PV-2.04bit-HF", False),
+    ("CRVQ-PV-2.06bit", "crvq", "Qwen2-1.5B-CRVQ-PV-2.06bit-HF", False),
 )
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -109,9 +108,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-length", type=int, default=128)
     parser.add_argument("--new-tokens", type=int, default=128)
-    parser.add_argument("--requests-per-window", type=int, default=20)
-    parser.add_argument("--windows", type=int, default=3)
-    parser.add_argument("--warmup-iters", type=int, default=1)
+    parser.add_argument("--requests-per-window", type=int, default=10)
+    parser.add_argument("--windows", type=int, default=5)
+    parser.add_argument("--warmup-iters", type=int, default=3)
     parser.add_argument("--model-root", type=Path, default=Path(os.getenv("MODEL_ROOT", "/home/ubuntu/data/models/NE")))
     parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent / "results" / "energy")
     args = parser.parse_args()
@@ -203,7 +202,7 @@ def main() -> None:
     for row in models:
         energy = row["gpu_j_per_request_p50"]
         row["gpu_energy_per_request_reduction_vs_fp16_pct"] = 100 * (1 - energy / energy_by_model["FP16"])
-        row["gpu_energy_per_request_reduction_vs_awq_pct"] = 100 * (1 - energy / energy_by_model["AWQ-4bit"])
+        row["gpu_energy_per_request_reduction_vs_awq_opt_pct"] = 100 * (1 - energy / energy_by_model["AWQ-4bit-Opt"])
     write_result(run / "summary.json", {**metadata, "models": models})
 
 

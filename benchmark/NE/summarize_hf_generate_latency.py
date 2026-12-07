@@ -15,6 +15,8 @@ def summarize_metric(values: list[float]) -> dict[str, float]:
 
 
 def read_e2e_throughput(result: dict, path: Path) -> float | None:
+    if result.get("throughput_aggregation") == "median_per_request":
+        return round(median(req["e2e_tokens_per_second"] for req in result["requests"]), 4)
     if "e2e_throughput_tokens_per_second" in result:
         return result["e2e_throughput_tokens_per_second"]
 
@@ -62,6 +64,7 @@ def main() -> None:
             "model_label": label,
             "model_path": result["model_path"],
             "sample_count": len(requests),
+            "e2e_aggregation": result.get("throughput_aggregation", "aggregate"),
             "ttft_ms": summarize_metric(ttft_ms),
             "tpot_ms": summarize_metric(tpot_ms),
             "prefill_throughput_tokens_per_second": summarize_metric([input_tokens * 1000 / ms for ms in ttft_ms]),

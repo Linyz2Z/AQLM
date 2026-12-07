@@ -12,20 +12,20 @@ if (( $# > 1 )); then
     exit 2
 fi
 
-case "${1:-smoke}" in
+case "${1:-final}" in
+    final) workloads=(128:128 256:256 512:512 1024:1024 2048:2048) ;;
     smoke) workloads=(128:128) ;;
     quick) workloads=(128:128 512:512 2048:2048) ;;
     full) workloads=(128:128 512:128 2048:128 128:512 128:2048 512:512 2048:2048) ;;
-    *) printf 'Usage: %s [smoke|quick|full]\n' "$0" >&2 && exit 2 ;;
+    *) printf 'Usage: %s [final|smoke|quick|full]\n' "$0" >&2 && exit 2 ;;
 esac
 
 models=(
     'FP16|base|Qwen2-1.5B'
-    'AWQ-4bit|awq|Qwen2-1.5B-AutoAWQ-4Bit-v2|--no-awq-fuse-layers'
     'AWQ-4bit-Opt|awq|Qwen2-1.5B-AutoAWQ-4Bit-v2|--awq-fuse-layers'
-    'AQLM-2bit|aqlm|Qwen2-1.5B-AQLM-2x8-v2-e2e-HF'
     'AQLM-PV-2bit|aqlm|Qwen2-1.5B-AQLM-2x8-200k-v2-ft-PV-HF'
-    'CRVQ-PV|crvq|Qwen2-1.5B-CRVQ-2x8+8+8-0.03-200k-appended-20pct-v4-ft-PV-HF'
+    'CRVQ-PV-2.04bit|crvq|Qwen2-1.5B-CRVQ-PV-2.04bit-HF'
+    'CRVQ-PV-2.06bit|crvq|Qwen2-1.5B-CRVQ-PV-2.06bit-HF'
 )
 
 results_root="${OUTPUT_ROOT:-${script_dir}/results}"
@@ -87,7 +87,7 @@ do
             --model-label "$label" --model-kind "$kind" --model-path "${model_root}/${directory}" "${model_options[@]}" \
             --input-length "$input_length" --new-tokens "$new_tokens" \
             --batch-size 1 --dtype float16 --attn-implementation flash_attention_2 --seed 0 \
-            --warmup-iters "${WARMUP_ITERS:-1}" --benchmark-iters "${BENCHMARK_ITERS:-3}" \
+            --warmup-iters "${WARMUP_ITERS:-3}" --benchmark-iters "${BENCHMARK_ITERS:-5}" \
             --memory-output-json "$memory_result" --latency-output-json "$latency_result" > "$log" 2>&1
         then
             tail -n 50 "$log" >&2

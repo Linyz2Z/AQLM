@@ -6,7 +6,15 @@ python_bin="${PYTHON_BIN:-/home/ubuntu/miniconda3/envs/AQLM-AWQ/bin/python}"
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-5}"
 
-exec "$python_bin" -u "${script_dir}/hf_generate_energy_benchmark.py" \
-    --input-length 128 --new-tokens 128 \
-    --requests-per-window 10 --windows 3 \
-    "$@"
+benchmark="${script_dir}/hf_generate_energy_benchmark.py"
+# Explicit lengths select a single workload, as in the original CLI.
+for arg in "$@"; do
+    case "$arg" in
+        --input-length|--input-length=*|--new-tokens|--new-tokens=*|--help|-h)
+            exec "$python_bin" -u "$benchmark" "$@" ;;
+    esac
+done
+
+for length in 128 256 512 1024 2048; do
+    "$python_bin" -u "$benchmark" --input-length "$length" --new-tokens "$length" "$@"
+done

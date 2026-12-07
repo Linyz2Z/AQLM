@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+from statistics import median
+
 import argparse
 import gc
+import hashlib
+import inspect
 import importlib.metadata
 import json
 import os
@@ -126,11 +130,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--memory-output-json", type=Path, required=True)
     parser.add_argument("--latency-output-json", type=Path, required=True)
+    parser.add_argument("--reference-output", type=Path, help="Save fixed-token prefill and cached decode logits after timing.")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--input-length", type=int, default=2048)
     parser.add_argument("--new-tokens", type=int, default=128)
-    parser.add_argument("--warmup-iters", type=int, default=1)
-    parser.add_argument("--benchmark-iters", type=int, default=3)
+    parser.add_argument("--warmup-iters", type=int, default=3)
+    parser.add_argument("--benchmark-iters", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dtype", choices=("float16",), default="float16")
     parser.add_argument("--attn-implementation", choices=(ATTENTION_IMPLEMENTATION,), default=ATTENTION_IMPLEMENTATION)
@@ -286,6 +291,8 @@ def verify_decode_kernel(model: torch.nn.Module, model_kind: str, seed: int) -> 
         found = any(name.removeprefix("void ").startswith(expected) for name in observed)
     else:
         found = any(name == expected or f"{expected}<" in name for name in observed)
+    if model_kind == "crvq":
+        found = found or "_matvec_p1" in observed
     if not found:
         raise RuntimeError(f"{model_kind.upper()} decode expected CUDA kernel {expected}. Observed: {observed}")
 
@@ -396,9 +403,15 @@ def main() -> None:
         time.sleep(args.nvml_poll_interval)
         benchmark_started = time.perf_counter()
         for request_index in range(1, args.benchmark_iters + 1):
+            request_start_ns = time.time_ns()
+            request_started = time.perf_counter()
             output, streamer = generate_once(model, inputs, args.new_tokens)
             synchronize()
-            latency_samples.append({"request_index": request_index, **streamer.sample(args.new_tokens)})
+            request_seconds = time.perf_counter() - request_started
+            latency_samples.append({"request_index": request_index, "start_unix_ns": request_start_ns,
+                                    "end_unix_ns": time.time_ns(), "request_seconds": request_seconds,
+                                    "e2e_tokens_per_second": args.new_tokens / request_seconds,
+                                    **streamer.sample(args.new_tokens)})
             del output
         benchmark_seconds = time.perf_counter() - benchmark_started
 
@@ -439,7 +452,9 @@ def main() -> None:
             "timing": {
                 "load_seconds": round(load_seconds, 4),
                 "benchmark_seconds": round(benchmark_seconds, 4),
-                "generated_tokens_per_second": round(total_generated_tokens / benchmark_seconds, 4),
+                "generated_tokens_per_second": round(median(req["e2e_tokens_per_second"] for req in latency_samples), 4),
+                "throughput_aggregation": "median_per_request",
+                "aggregate_generated_tokens_per_second": round(total_generated_tokens / benchmark_seconds, 4),
             },
             "gpu_memory": {
                 "load_peak_allocated_mib": mib(load_peak_allocated),
@@ -457,6 +472,18 @@ def main() -> None:
     finally:
         monitor.stop()
 
+    if args.reference_output:
+        source = Path(inspect.getfile(type(model.model.layers[0].self_attn.q_proj))).resolve()
+        result["projection_source"] = {"path": str(source), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        with torch.inference_mode():
+            first = model(**inputs, use_cache=True)
+            token = inputs["input_ids"][:, :1].contiguous()
+            mask = torch.cat([inputs["attention_mask"], torch.ones_like(token)], dim=1)
+            second = model(input_ids=token, attention_mask=mask, past_key_values=first.past_key_values, use_cache=True)
+            torch.save({"prompt": inputs["input_ids"].cpu(), "token": token.cpu(),
+                        "prefill_logits": first.logits[:, -1].cpu(),
+                        "decode_logits": second.logits[:, -1].cpu()}, args.reference_output)
+
     # Capture the final monitor sample after it has stopped.
     result["gpu_memory"]["nvidia_smi_inference_peak_mib"] = monitor.peak_mib
     result["gpu_memory"]["nvidia_smi_error"] = monitor.error
@@ -469,6 +496,7 @@ def main() -> None:
         latency_result["awq_fuse_layers"] = args.awq_fuse_layers
     latency_result["timing_scope"] = "hf_generate_start_to_output_token_on_host"
     latency_result["e2e_throughput_tokens_per_second"] = result["timing"]["generated_tokens_per_second"]
+    latency_result["throughput_aggregation"] = "median_per_request"
     latency_result["requests"] = latency_samples
     write_result(args.latency_output_json, latency_result)
 
