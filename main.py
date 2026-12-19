@@ -5,6 +5,7 @@ from itertools import chain
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 import torch
+from src.exp2_profile import profile as exp2
 import torch.nn as nn
 from tqdm import trange
 from tqdm.auto import trange
@@ -56,6 +57,7 @@ def quantize_model(model: PreTrainedModel, args: Namespace):
         train_data = data
         val_data = None
 
+    exp2.setup(args, train_data, val_data)
     results = quantize_aq(model, train_data, val_data, args)
     print(f"quantization time: {time.time() - tick:.1f}")
     return results
@@ -201,6 +203,7 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
     for layer_index in range(len(layers)):
         print(f"\n---------------- Layer {layer_index} of {len(layers)} ----------------")
         stats_payload = {}
+        exp2.start(layer_index)
         start_time = time.time()
 
         # quantized layer will return there
@@ -231,7 +234,8 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
         if run_validation and not loaded_layer:  # note: if we skip validation, val_outs will still be updated later
             if len(args.devices) == 1:
                 assert len(val_inps) == len(val_outs) == 1
-                update_outs(layer, val_inps[0], val_outs[0], compute_mse=not args.skip_out_loss, **forward_args)
+                with exp2.stage("val_output"):
+                    update_outs(layer, val_inps[0], val_outs[0], compute_mse=not args.skip_out_loss, **forward_args)
             else:
                 update_outs_parallel(
                     args.devices, layer, val_inps, val_outs, compute_mse=not args.skip_out_loss, **forward_args
@@ -268,6 +272,7 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
                     **forward_args,
                 )
             for sublayer_name in aq_handlers.keys():
+                exp2.projection = sublayer_name
                 print(f"Quantizing module {sublayer_name} of layer {layer_index}")
                 if "mixtral" in model.config.model_type.lower() and args.mix_compression:
                     assert "mixtral" in model.config.model_type.lower()
@@ -302,6 +307,7 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
                 print("curent_avg_bits", overall_bits / number_of_quantized_params)
                 quantizers["model.layers.%d.%s" % (layer_index, sublayer_name)] = ()  # to be updated
 
+            exp2.projection = None
             del aq_handlers
             assert not loaded_layer
 
@@ -309,15 +315,16 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
             print(layer)
             layer = layer.to(dtype=torch.float32)
             with using_tf32(enabled=True):
-                layer = finetune_groupwise(
-                    layer=layer,
-                    train_inps=inps,
-                    train_outs=outs,
-                    args=args,
-                    valid_inps=val_inps,
-                    valid_outs=val_outs,
-                    **forward_args,
-                )
+                with exp2.stage("ft"):
+                    layer = finetune_groupwise(
+                        layer=layer,
+                        train_inps=inps,
+                        train_outs=outs,
+                        args=args,
+                        valid_inps=val_inps,
+                        valid_outs=val_outs,
+                        **forward_args,
+                    )
             layer = layer.to(dtype=layer_dtype_original)
             print("FINISHED FINETUNING")
 
@@ -332,7 +339,8 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
         should_compute_mse = not (args.skip_out_loss or loaded_layer)
         if len(args.devices) == 1:
             assert len(inps) == len(outs) == 1
-            out_losses = update_outs(layer, inps[0], outs[0], compute_mse=should_compute_mse, **forward_args)
+            with exp2.stage("update"):
+                out_losses = update_outs(layer, inps[0], outs[0], compute_mse=should_compute_mse, **forward_args)
         else:
             out_losses = update_outs_parallel(
                 args.devices, layer, inps, outs, compute_mse=should_compute_mse, **forward_args
@@ -342,9 +350,10 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
         if run_validation:
             if len(args.devices) == 1:
                 assert len(val_inps) == len(val_outs) == 1
-                out_val_losses = update_outs(
-                    layer, val_inps[0], val_outs[0], compute_mse=should_compute_mse, **forward_args
-                )
+                with exp2.stage("update"):
+                    out_val_losses = update_outs(
+                        layer, val_inps[0], val_outs[0], compute_mse=should_compute_mse, **forward_args
+                    )
             else:
                 out_val_losses = update_outs_parallel(
                     args.devices, layer, val_inps, val_outs, compute_mse=should_compute_mse, **forward_args
@@ -360,12 +369,15 @@ def quantize_aq(model: PreTrainedModel, data: Sequence, val_data: Optional[Seque
             val_inps, val_outs = val_outs, val_inps
 
         # Logging
+        exp2.finish(stats_payload)
         stats_payload["layer_time"] = time.time() - start_time
         stats_payload["Step"] = layer_index
         if args.wandb:
             wandb.log(stats_payload, step=layer_index)
         if not loaded_layer:
             print(stats_payload)
+        if exp2.enabled and layer_index + 1 == exp2.blocks:
+            return quantizers  # Partial checkpoint, skip full-model finalization
 
     print("=====================\nFinal stats:")
     if args.save:
@@ -474,10 +486,11 @@ def init_aq_engines(
                 setattr(module, child_name, _LayerWrapperThatAccumulatesXTX(child, wrapped_layer_to_hander[child]))
 
     # compute output activations and accumulate XTX
-    for j in trange(len(inps_tensor), desc="calc outs before quantization", leave=False):
-        outs_tensor[j].copy_(
-            layer(inps_tensor[j].to(device).unsqueeze(0), **forward_args)[0].view_as(outs_tensor[j]), non_blocking=True
-        )
+    with exp2.stage("train_h"):
+        for j in trange(len(inps_tensor), desc="calc outs before quantization", leave=False):
+            outs_tensor[j].copy_(
+                layer(inps_tensor[j].to(device).unsqueeze(0), **forward_args)[0].view_as(outs_tensor[j]), non_blocking=True
+            )
 
     # remove wrappers
     for module in list(layer.modules()):
@@ -904,6 +917,8 @@ def main():
     if not args.load and not args.no_quant:
         print("\n============ Quantizing model... ============")
         quantize_model(model, args)
+        if exp2.enabled:
+            return  # No PPL on partially quantized models
 
     print("\n============ Evaluating perplexity... ============")
     torch.cuda.reset_peak_memory_stats()
